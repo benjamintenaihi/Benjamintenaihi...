@@ -68,7 +68,9 @@ def main():
     cols = ["game", "team", "book", "odds", "model_p", "implied_p", "edge", "stake"]
     print(df.sort_values("edge", ascending=False)[cols].round(3).to_string(index=False))
     print(f"\nValue bets (edge >= {MIN_EDGE:.0%}):")
-    v = df[df["edge"] >= MIN_EDGE].sort_values("edge", ascending=False)[cols].round(3)
+    from engine import is_value
+
+    v = df[is_value(df, MIN_EDGE, 0.10)].sort_values("edge", ascending=False)[cols].round(3)
     print(v.to_string(index=False) if not v.empty else "None right now.")
 
 

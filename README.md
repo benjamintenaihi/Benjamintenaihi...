@@ -1,33 +1,29 @@
----
-title: NBA Value
-emoji: 🏀
-colorFrom: green
-colorTo: gray
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # NBA Value (phone-friendly web app)
 
 Elo + rest model -> win probabilities -> compared with bookmaker odds -> value
 bets as phone-friendly cards. The app builds its own model from ESPN results,
 so no computer or terminal is needed.
 
-## Phone-only setup (Hugging Face Spaces, free)
-1. In your phone browser, sign up at huggingface.co.
-2. New Space -> choose "Docker" as the SDK (blank template) -> set it to Private.
-3. Files tab -> Add file -> Upload files. Upload everything from the unzipped
-   folder, including the hidden .streamlit folder if your phone shows it
-   (optional, only sets the dark theme). Dockerfile and README.md must be at the top level.
-4. Space Settings -> Variables and secrets -> add a SECRET:
-       ODDS_API_KEY = your key from the-odds-api.com (free tier)
-   and optionally a variable BANKROLL = 1000
-5. Wait for it to build, open the Space, tap "Build model" the first time,
-   then Share -> Add to Home Screen.
+## Phone-only setup (free: GitHub + Streamlit Community Cloud)
+1. Unzip the file on your phone (Files app). 
+2. In your phone browser, sign up at github.com (free). Tip: if buttons look
+   missing, switch the browser to "Desktop site".
+3. Create a new repository, set it to Private.
+4. Add file -> Upload files. Select all the unzipped files (app.py, engine.py,
+   value.py, model.py, data.py, pipeline.py, fetch_games.py, requirements.txt,
+   README.md) and commit. The .streamlit folder is optional (dark theme only).
+5. Go to share.streamlit.io, sign in with GitHub, tap Create app, pick your
+   repo, branch main, main file app.py.
+6. Before deploying, open Advanced settings -> Secrets and paste:
+       ODDS_API_KEY = "your key from the-odds-api.com"
+       BANKROLL = "1000"
+7. Deploy. Open the app, tap "Build model" the first time (1-3 minutes), then
+   Share -> Add to Home Screen.
 
-Free Spaces sleep when idle and wipe local files on restart, so after a
-restart tap "Build model" again (1-3 min). Download your bet log CSV regularly.
+Free apps sleep when idle and may wipe local files on restart, so after a
+restart tap "Build model" again. Download your bet log CSV regularly.
+If a private repo is not accepted on your plan, make the repo public: it
+holds no secrets, because your API key lives in Secrets, not in the files.
 
 ## Running on a computer instead
     pip install -r requirements.txt

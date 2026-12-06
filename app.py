@@ -72,7 +72,9 @@ def card(r):
         c1.markdown(f"<div class='lbl'>Odds</div><div class='big'>{r['odds']:.2f}</div>", unsafe_allow_html=True)
         c2.markdown(f"<div class='lbl'>Edge</div><div class='big {cls}'>{e * 100:+.1f}%</div>", unsafe_allow_html=True)
         c3.markdown(f"<div class='lbl'>Stake</div><div class='big'>${r['stake']:.0f}</div>", unsafe_allow_html=True)
-        st.caption(f"Model {pct(r['model_p'])} vs market {pct(r['implied_p'])}")
+        cons = r.get("consensus_p")
+        cons_txt = f" · consensus {pct(cons)} ({int(r['n_books'])} books)" if pd.notna(cons) else ""
+        st.caption(f"Model {pct(r['model_p'])} vs best price {pct(r['implied_p'])}{cons_txt}")
 
 
 st.title("🏀 NBA Value")
@@ -108,13 +110,14 @@ if "built" in st.session_state:
     b = st.session_state.pop("built")
     st.success(f"Model built from {b['games']:,} games through {b['through']}.")
 
-tab_bets, tab_games, tab_log, tab_model = st.tabs(["Bets", "Games", "Log", "Model"])
+tab_bets, tab_games, tab_players, tab_log, tab_model = st.tabs(["Bets", "Games", "Players", "Log", "Model"])
 
 api_key = get_secret("ODDS_API_KEY")
 
 with st.expander("⚙️ Settings"):
     bankroll = st.number_input("Bankroll ($)", min_value=10.0, value=float(get_secret("BANKROLL", 1000)), step=50.0)
     min_edge = st.slider("Minimum edge", 0.0, 0.15, 0.04, 0.005, format="%.3f")
+    max_edge = st.slider("Ignore edges above (likely model error)", 0.05, 0.30, 0.10, 0.01, format="%.2f")
     if not api_key:
         api_key = st.text_input("Odds API key", type="password")
     if st.button("🔄 Refresh odds"):
@@ -145,10 +148,15 @@ with tab_bets:
     elif df.empty:
         st.info("No NBA games with odds right now.")
     else:
-        v = df[df["edge"] >= min_edge].sort_values("edge", ascending=False)
-        st.caption(f"{len(v)} value bet(s) at ≥ {min_edge * 100:.1f}% edge · quarter Kelly, 2% cap")
+        from engine import is_value
+
+        v = df[is_value(df, min_edge, max_edge)].sort_values("edge", ascending=False)
+        st.caption(
+            f"{len(v)} value bet(s): edge {min_edge * 100:.1f}–{max_edge * 100:.0f}%, best price beats "
+            f"market consensus, 3+ bookmakers · quarter Kelly, 2% cap"
+        )
         if v.empty:
-            st.info("Nothing clears your edge threshold. That's normal: most games have no value.")
+            st.info("Nothing passes the filters. That's normal: most games have no value.")
         for _, r in v.iterrows():
             card(r)
             key = f"{r['game']}|{r['team']}"
@@ -174,6 +182,62 @@ with tab_games:
                         f"edge {r['edge'] * 100:+.1f}%"
                     )
                     st.progress(float(r["model_p"]))
+
+# ---------------- Players ----------------
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _player_logs(ids):
+    from playerstats import fetch_logs
+    return fetch_logs(list(ids))
+
+
+with tab_players:
+    gpath = Path("games.csv")
+    if not gpath.exists():
+        st.info("Build the model first so there's a game list to pull player stats from.")
+    else:
+        gm = pd.read_csv(gpath, parse_dates=["date"])
+        days = st.radio("Window", [7, 14, 30], index=1, horizontal=True, format_func=lambda d: f"Last {d} days")
+        recent = gm[gm["date"] >= gm["date"].max() - pd.Timedelta(days=days)]
+        ids = tuple(recent["game_id"].astype(str).tolist()[-200:])
+        st.caption(f"{len(ids)} games in window. Loading takes about 10–30 seconds the first time, then it's cached.")
+        if st.button("📊 Load player stats"):
+            with st.spinner(f"Downloading {len(ids)} box scores…"):
+                st.session_state["plogs"] = _player_logs(ids)
+
+        if "plogs" in st.session_state:
+            logs, failed = st.session_state["plogs"]
+            if logs.empty:
+                st.warning("No player data came back. ESPN may have changed its format or be unreachable.")
+            else:
+                from playerstats import averages
+
+                if failed:
+                    st.caption(f"{failed} game(s) failed to load and are missing.")
+                c1, c2 = st.columns(2)
+                team = c1.selectbox("Team", ["All"] + sorted(logs["team"].unique()))
+                min_gp = c2.number_input("Min games", 1, 30, min(3, days // 3), 1)
+                q = st.text_input("Search player")
+                avg = averages(logs, int(min_gp))
+                if team != "All":
+                    avg = avg[avg["team"] == team]
+                if q:
+                    avg = avg[avg["player"].str.contains(q, case=False)]
+                sort_by = st.selectbox("Sort by", ["PPG", "RPG", "APG", "MPG", "SPG", "BPG", "TPM"])
+                avg = avg.sort_values(sort_by, ascending=False)
+                st.dataframe(
+                    avg[["player", "team", "GP", "MPG", "PPG", "RPG", "APG"]],
+                    use_container_width=True, hide_index=True, height=420,
+                )
+                if not avg.empty:
+                    who = st.selectbox("Player game log", avg["player"].tolist())
+                    gl = logs[logs["player"] == who].merge(gm[["game_id", "date"]].astype({"game_id": str}), on="game_id")
+                    gl = gl.sort_values("date")
+                    st.line_chart(gl.set_index("date")[["PTS", "REB", "AST"]], height=220)
+                    st.dataframe(
+                        gl.sort_values("date", ascending=False)[["date", "team", "MIN", "PTS", "REB", "AST", "TPM"]]
+                        .assign(date=lambda d: d["date"].dt.strftime("%d %b")),
+                        use_container_width=True, hide_index=True,
+                    )
 
 # ---------------- Log ----------------
 with tab_log:
