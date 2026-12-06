@@ -47,10 +47,45 @@ def _load():
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _rows(api_key, bankroll):
+def _rows(api_key, bankroll, pen=()):
     from engine import build_rows
     model, state = _load()
-    return build_rows(api_key, bankroll, model, state)
+    return build_rows(api_key, bankroll, model, state, dict(pen))
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _injury_feed():
+    from injuries import fetch_injuries
+    return fetch_injuries()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _recent_logs(ids):
+    from playerstats import fetch_logs
+    return fetch_logs(list(ids))
+
+
+def injury_adjustments():
+    """Returns (penalties dict, detail DataFrame, warning text or None)."""
+    from injuries import team_adjustments
+    from playerstats import averages
+
+    gpath = Path("games.csv")
+    if not gpath.exists():
+        return {}, pd.DataFrame(), "No game list yet, so injuries can't be weighted."
+    gm = pd.read_csv(gpath, parse_dates=["date"])
+    recent = gm[gm["date"] >= gm["date"].max() - pd.Timedelta(days=21)]
+    ids = tuple(recent["game_id"].astype(str).tolist()[-220:])
+    try:
+        inj = _injury_feed()
+        logs, failed = _recent_logs(ids)
+        if logs.empty:
+            return {}, pd.DataFrame(), "Player data didn't load, so injuries aren't applied."
+        pen, detail = team_adjustments(inj, averages(logs, 1))
+        warn = f"{failed} box score(s) failed to load." if failed else None
+        return pen, detail, warn
+    except Exception as ex:
+        return {}, pd.DataFrame(), f"Injury data unavailable ({ex}). Predictions ignore injuries."
 
 
 def pct(x):
@@ -75,6 +110,8 @@ def card(r):
         cons = r.get("consensus_p")
         cons_txt = f" · consensus {pct(cons)} ({int(r['n_books'])} books)" if pd.notna(cons) else ""
         st.caption(f"Model {pct(r['model_p'])} vs best price {pct(r['implied_p'])}{cons_txt}")
+        if r.get("inj_self", 0) or r.get("inj_opp", 0):
+            st.caption(f"🩹 Injury adj (Elo): {r['team']} −{r['inj_self']:.0f}, {r['opponent']} −{r['inj_opp']:.0f}")
 
 
 st.title("🏀 NBA Value")
@@ -110,7 +147,9 @@ if "built" in st.session_state:
     b = st.session_state.pop("built")
     st.success(f"Model built from {b['games']:,} games through {b['through']}.")
 
-tab_bets, tab_games, tab_players, tab_log, tab_model = st.tabs(["Bets", "Games", "Players", "Log", "Model"])
+tab_bets, tab_games, tab_inj, tab_players, tab_log, tab_model = st.tabs(
+    ["Bets", "Games", "Injuries", "Players", "Log", "Model"]
+)
 
 api_key = get_secret("ODDS_API_KEY")
 
@@ -118,6 +157,7 @@ with st.expander("⚙️ Settings"):
     bankroll = st.number_input("Bankroll ($)", min_value=10.0, value=float(get_secret("BANKROLL", 1000)), step=50.0)
     min_edge = st.slider("Minimum edge", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_edge = st.slider("Ignore edges above (likely model error)", 0.05, 0.30, 0.10, 0.01, format="%.2f")
+    use_inj = st.toggle("Adjust for injuries (experimental)", value=True)
     if not api_key:
         api_key = st.text_input("Odds API key", type="password")
     if st.button("🔄 Refresh odds"):
@@ -130,12 +170,17 @@ with st.expander("⚙️ Settings"):
         except Exception as ex:
             st.error(f"Update failed: {ex}")
 
+pen, inj_detail, inj_warn = {}, pd.DataFrame(), None
+if use_inj and Path("games.csv").exists():
+    with st.spinner("Checking injuries (first load takes up to a minute)…"):
+        pen, inj_detail, inj_warn = injury_adjustments()
+
 df = pd.DataFrame()
 err = None
 if api_key:
     try:
         with st.spinner("Loading odds…"):
-            df = _rows(api_key, bankroll)
+            df = _rows(api_key, bankroll, tuple(sorted(pen.items())))
     except Exception as ex:  # network, quota, bad key
         err = str(ex)
 else:
@@ -182,6 +227,41 @@ with tab_games:
                         f"edge {r['edge'] * 100:+.1f}%"
                     )
                     st.progress(float(r["model_p"]))
+
+# ---------------- Injuries ----------------
+with tab_inj:
+    if not use_inj:
+        st.info("Injury adjustment is off. Turn it on in Settings.")
+    else:
+        if inj_warn:
+            st.warning(inj_warn)
+        if inj_detail.empty:
+            st.info("No injury data loaded.")
+        else:
+            st.caption(
+                "Only players who played in the last 21 days are weighted (longer absences are already in the "
+                "team rating). Elo points: roughly 28 Elo ≈ 1 point on the spread. Heuristic, not backtested."
+            )
+            only_today = st.toggle("Only teams playing in the odds feed", value=True)
+            teams_today = set()
+            if not df.empty:
+                for g in df["game"]:
+                    a, h = g.split(" @ ")
+                    teams_today.update([a, h])
+            shown = inj_detail[inj_detail["elo"] > 0]
+            if only_today and teams_today:
+                shown = shown[shown["team"].isin(teams_today)]
+            if shown.empty:
+                st.info("No weighted injuries for these teams right now.")
+            for team, g in shown.groupby("team"):
+                total = min(g["elo"].sum(), 200)
+                with st.expander(f"{team} · −{total:.0f} Elo"):
+                    for _, r in g.iterrows():
+                        inj = f" ({r['injury']})" if r["injury"] else ""
+                        st.markdown(f"**{r['player']}** · {r['status']}{inj} · −{r['elo']:.0f} Elo")
+                        if r["comment"]:
+                            st.caption(r["comment"])
+            st.caption(f"{int((inj_detail['elo'] == 0).sum())} other listed injuries have no weight (not seen playing recently).")
 
 # ---------------- Players ----------------
 @st.cache_data(ttl=6 * 3600, show_spinner=False)

@@ -16,8 +16,10 @@ def load_model():
     return joblib.load("model.joblib"), json.load(open("state.json"))
 
 
-def build_rows(api_key, bankroll, model, state):
-    """One row per side per game, using the best price across bookmakers."""
+def build_rows(api_key, bankroll, model, state, penalties=None):
+    """One row per side per game, using the best price across bookmakers.
+    penalties: optional {team: Elo points lost to injuries}."""
+    penalties = penalties or {}
     rows = []
     for ev in fetch_odds(api_key):
         home, away = norm(ev["home_team"]), norm(ev["away_team"])
@@ -27,7 +29,10 @@ def build_rows(api_key, bankroll, model, state):
         et_date = (
             pd.Timestamp(start, tz="UTC").tz_convert("America/New_York").tz_localize(None).normalize()
         )
-        p_home = float(model.predict_proba(features_for(state, home, away, et_date))[0, 1])
+        X = features_for(state, home, away, et_date)
+        pen_h, pen_a = penalties.get(home, 0.0), penalties.get(away, 0.0)
+        X.loc[0, "elo_diff"] += pen_a - pen_h  # a depleted home team lowers the diff
+        p_home = float(model.predict_proba(X)[0, 1])
 
         best = {}
         fair = {}  # team -> list of de-vigged win probabilities, one per bookmaker
@@ -70,6 +75,8 @@ def build_rows(api_key, bankroll, model, state):
                 stake=stake,
                 consensus_p=consensus_p,
                 n_books=len(cons),
+                inj_self=penalties.get(norm(team), 0.0),
+                inj_opp=penalties.get(norm(opp), 0.0),
                 # does the best price beat the market's own fair price?
                 price_edge=(odds * consensus_p - 1) if consensus_p else None,
             ))
