@@ -209,7 +209,7 @@ with tab_bets:
                 st.session_state.setdefault("log", []).append(
                     dict(placed=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"), game=r["game"],
                          bet=r["team"], book=r["book"], odds=r["odds"], stake=round(r["stake"], 2),
-                         model_p=round(r["model_p"], 3), result="pending")
+                         model_p=round(r["model_p"], 3), result="pending", note="")
                 )
                 st.toast("Logged")
 
@@ -321,13 +321,80 @@ with tab_players:
 
 # ---------------- Log ----------------
 with tab_log:
-    log = st.session_state.get("log", [])
+    from betlog import COLUMNS, RESULTS, normalize, summary, profit
+
+    log = st.session_state.setdefault("log", [])
+
+    # --- add your own bet ---
+    with st.expander("➕ Add a bet", expanded=not log):
+        with st.form("add_bet", clear_on_submit=True):
+            sel = st.text_input("Bet (e.g. Phoenix Suns to win)")
+            game = st.text_input("Game / event (optional)")
+            c1, c2 = st.columns(2)
+            odds_in = c1.number_input("Odds (decimal)", min_value=1.01, value=2.00, step=0.05, format="%.2f")
+            stake_in = c2.number_input("Stake ($)", min_value=0.0, value=10.0, step=5.0)
+            book_in = st.text_input("Bookmaker (optional)")
+            c3, c4 = st.columns(2)
+            result_in = c3.selectbox("Result", RESULTS)
+            note_in = c4.text_input("Note (optional)")
+            if st.form_submit_button("Save bet", use_container_width=True):
+                if not sel.strip():
+                    st.error("Enter what you bet on.")
+                else:
+                    log.append(dict(
+                        placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"),
+                        game=game.strip(), bet=sel.strip(), book=book_in.strip(),
+                        odds=odds_in, stake=stake_in, model_p=None, result=result_in, note=note_in.strip(),
+                    ))
+                    st.rerun()
+
+    # --- restore from a saved CSV ---
+    up = st.file_uploader("Restore a saved log (CSV)", type="csv")
+    if up is not None and st.session_state.get("_restored") != up.name + str(up.size):
+        try:
+            st.session_state["log"] = normalize(pd.read_csv(up)).to_dict("records")
+            st.session_state["_restored"] = up.name + str(up.size)
+            st.rerun()
+        except Exception as ex:
+            st.error(f"Couldn't read that file: {ex}")
+
     if not log:
-        st.info("Bets you log appear here. Download the CSV to keep them (the log resets when the app restarts).")
+        st.info("No bets yet. Add one above, or restore your saved CSV.")
     else:
-        ldf = pd.DataFrame(log)
-        st.dataframe(ldf, use_container_width=True, hide_index=True)
-        st.download_button("⬇️ Download log CSV", ldf.to_csv(index=False), "bet_log.csv", "text/csv")
+        ldf = normalize(pd.DataFrame(log))
+        s = summary(ldf)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Profit", f"${s['profit']:+.2f}")
+        m2.metric("ROI", f"{s['roi'] * 100:+.1f}%")
+        m3.metric("Record", f"{s['wins']}-{s['settled'] - s['wins']}")
+        st.caption(f"{s['bets']} bets · {s['pending']} pending · ${s['staked']:.0f} staked on settled bets")
+
+        st.caption("Tap a Result cell to settle a bet. Select a row and press the bin icon to delete it.")
+        edited = st.data_editor(
+            ldf,
+            hide_index=True,
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "result": st.column_config.SelectboxColumn("result", options=RESULTS, required=True),
+                "odds": st.column_config.NumberColumn("odds", format="%.2f", min_value=1.01),
+                "stake": st.column_config.NumberColumn("stake", format="%.2f", min_value=0.0),
+                "model_p": st.column_config.NumberColumn("model_p", format="%.3f", disabled=True),
+            },
+            key="log_editor",
+        )
+        new_df = normalize(edited)
+        if new_df.to_csv(index=False) != ldf.to_csv(index=False):  # csv compare: NaN-safe
+            st.session_state["log"] = new_df.to_dict("records")
+            st.rerun()
+
+        st.download_button(
+            "⬇️ Download log CSV (do this to keep it)",
+            normalize(pd.DataFrame(st.session_state["log"])).to_csv(index=False),
+            "bet_log.csv", "text/csv", use_container_width=True,
+        )
+        st.warning("The log lives in this session only. If the app restarts it's cleared, so download the CSV "
+                   "after changes and restore it here next time.")
 
 # ---------------- Model ----------------
 with tab_model:
