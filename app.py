@@ -25,6 +25,10 @@ h1 {font-size: 1.5rem !important; margin-bottom: 0.2rem;}
 .big {font-size: 1.5rem; font-weight: 700; line-height: 1.1;}
 .lbl {opacity: 0.65; font-size: 0.72rem; text-transform: uppercase; letter-spacing: .04em;}
 .pos {color: #1a9e55;} .neg {color: #c9453b;}
+.stTabs [aria-selected="true"] {color: #C084FC;}
+div[data-testid="stAlert"] {background: #1A0B2E; border: 1px solid #7E22CE; border-radius: 12px;}
+div[data-testid="stAlert"] * {color: #D8B4FE;}
+details {border: 1px solid #3B1D5E !important; background: #0D0614; border-radius: 12px;}
 </style>
 """,
     unsafe_allow_html=True,
