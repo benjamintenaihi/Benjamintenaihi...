@@ -1,14 +1,10 @@
 name: Build Android APK
 
-# Builds a small Android app that opens your Streamlit app full screen.
-# Run it from the Actions tab: choose "Build Android APK" -> Run workflow -> paste your app URL.
-# The finished APK appears under Releases (right side of your repo's main page).
-
 on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: "Your Streamlit app URL, e.g. https://yourapp.streamlit.app"
+        description: "Your Streamlit app URL"
         required: true
         type: string
 
