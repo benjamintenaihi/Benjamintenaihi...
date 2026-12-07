@@ -32,6 +32,7 @@ def fetch_odds(key):
         timeout=30,
     )
     r.raise_for_status()
+    fetch_odds.last_remaining = r.headers.get("x-requests-remaining")  # Odds API credits left
     return r.json()
 
 

@@ -46,7 +46,7 @@ def _load():
     return load_model()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=540, show_spinner=False)
 def _rows(api_key, bankroll, pen=()):
     from engine import build_rows
     model, state = _load()
@@ -116,9 +116,29 @@ def _box(game_id):
     return _fetch_game(game_id)
 
 
-def add_to_slip(leg, odds, p=None, key="", spec=None):
+def add_to_slip(leg, odds, p=None, key="", spec=None, rerun=False):
     st.session_state.setdefault("slip", []).append(dict(leg=leg, odds=float(odds), p=p, key=key, spec=spec))
-    st.toast(f"Added to multi ({len(st.session_state['slip'])} legs)")
+    msg = f"Added to multi ({len(st.session_state['slip'])} legs)"
+    if rerun:  # inside an auto-refreshing panel: rerun the whole app so the Log tab updates
+        st.session_state["_toast"] = msg
+        st.rerun()
+    st.toast(msg)
+
+
+def syd(ts, fmt="%-I:%M%p"):
+    """Format a timestamp (ISO string or Timestamp) in Sydney time."""
+    t = pd.Timestamp(ts)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t
+    return t.tz_convert("Australia/Sydney").strftime(fmt).lower().replace("am", "am").replace("pm", "pm")
+
+
+def frag(run_every=None):
+    """st.fragment (auto-refreshing panel) when the Streamlit version has it, else a plain function."""
+    def deco(fn):
+        if not hasattr(st, "fragment"):
+            return fn
+        return st.fragment(run_every=run_every)(fn) if run_every else st.fragment(fn)
+    return deco
 
 
 def pct(x):
@@ -180,9 +200,12 @@ if "built" in st.session_state:
     b = st.session_state.pop("built")
     st.success(f"Model built from {b['games']:,} games through {b['through']}.")
 
-tab_bets, tab_props, tab_games, tab_inj, tab_players, tab_log, tab_model = st.tabs(
-    ["Bets", "Props", "Games", "Injuries", "Players", "Log", "Model"]
+tab_bets, tab_live, tab_props, tab_games, tab_inj, tab_players, tab_log, tab_model = st.tabs(
+    ["Bets", "Live", "Props", "Games", "Injuries", "Players", "Log", "Model"]
 )
+
+if "_toast" in st.session_state:
+    st.toast(st.session_state.pop("_toast"))
 
 api_key = get_secret("ODDS_API_KEY")
 
@@ -191,6 +214,13 @@ with st.expander("⚙️ Settings"):
     min_edge = st.slider("Minimum edge", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_edge = st.slider("Ignore edges above (likely model error)", 0.05, 0.30, 0.10, 0.01, format="%.2f")
     use_inj = st.toggle("Adjust for injuries (experimental)", value=True)
+    auto_odds_label = st.selectbox(
+        "Auto-refresh odds", ["Off", "Every 10 min", "Every 20 min", "Every 30 min"], index=1,
+        help="Each refresh uses 1 Odds API credit (free plan ~500/month). Only runs while the app is open.",
+    )
+    auto_live = st.toggle("Auto-refresh live scores (every 30s)", value=True)
+    alerts_on = st.toggle("Alerts for new value bets and line moves", value=True)
+    move_pct = st.slider("Line move alert size", 0.02, 0.15, 0.04, 0.01, format="%.2f")
     if not api_key:
         api_key = st.text_input("Odds API key", type="password")
     if st.button("🔄 Refresh odds"):
@@ -219,37 +249,166 @@ if api_key:
 else:
     err = "Add your Odds API key in Settings."
 
-# ---------------- Bets ----------------
-with tab_bets:
-    if err:
-        st.warning(err)
-    elif df.empty:
-        st.info("No NBA games with odds right now.")
-    else:
-        import settle
-        from engine import is_value
+# ---------------- Bets (auto-refreshing) ----------------
+AUTO_SECS = {"Off": None, "Every 10 min": 600, "Every 20 min": 1200, "Every 30 min": 1800}[auto_odds_label]
 
-        v = df[is_value(df, min_edge, max_edge)].sort_values("edge", ascending=False)
-        st.caption(
-            f"{len(v)} value bet(s): edge {min_edge * 100:.1f}–{max_edge * 100:.0f}%, best price beats "
-            f"market consensus, 3+ bookmakers · quarter Kelly, 2% cap"
-        )
-        if v.empty:
-            st.info("Nothing passes the filters. That's normal: most games have no value.")
-        for _, r in v.iterrows():
-            card(r)
-            key = f"{r['game']}|{r['team']}"
-            if st.button(f"➕ Log bet: {r['team']} @ {r['odds']:.2f}", key=key):
-                st.session_state.setdefault("log", []).append(
-                    dict(placed=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"), game=r["game"],
-                         bet=r["team"], book=r["book"], odds=r["odds"], stake=round(r["stake"], 2),
-                         model_p=round(r["model_p"], 3), result="pending", note="", kind="ml",
-                         spec=settle.dumps(settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"])))
-                )
-                st.toast("Logged")
-            if st.button(f"🧩 Add to multi: {r['team']}", key="slip|" + key):
-                add_to_slip(f"{r['team']} to win", r["odds"], r["model_p"], key=r["game"],
-                            spec=settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"]))
+
+def move_caption(hist, r):
+    h = hist.get(f"{r['game']}|{r['team']}", [])
+    if len(h) < 2:
+        return ""
+    first, now = h[0]["odds"], float(r["odds"])
+    if abs(now / first - 1) < 0.005:
+        return f"Odds steady at {now:.2f} since {syd(h[0]['ts'])}"
+    arrow = "▲ lengthened" if now > first else "▼ shortened"
+    return f"Odds {first:.2f} → {now:.2f} {arrow} since {syd(h[0]['ts'])}"
+
+
+def bets_panel():
+    import movement
+    import settle
+    from engine import is_value
+
+    d, e = df, err
+    if api_key:
+        try:
+            d = _rows(api_key, bankroll, tuple(sorted(pen.items())))
+            e = None
+        except Exception as ex:  # network, quota, bad key
+            e = str(ex)
+    if e:
+        st.warning(e)
+        return
+    if d.empty:
+        st.info("No NBA games with odds right now.")
+        return
+
+    hist = st.session_state.setdefault("odds_hist", {})
+    moves = movement.record(hist, d, move_pct) if alerts_on else []
+    v = d[is_value(d, min_edge, max_edge)].sort_values("edge", ascending=False)
+
+    # alerts: new value bets and big line moves since the previous refresh
+    alerts = st.session_state.setdefault("alerts", [])
+    now_keys = {f"{r.game}|{r.team}" for r in v.itertuples()}
+    prev = st.session_state.get("flagged")
+    st.session_state["flagged"] = now_keys
+    stamp = syd(d["fetched_at"].iloc[0])
+    if alerts_on and prev is not None and (now_keys - prev):
+        txt = "New value bet: " + ", ".join(sorted(k.split("|")[1] for k in now_keys - prev))
+        alerts.insert(0, f"{stamp} 🔔 {txt}")
+        st.toast("🔔 " + txt)
+    if alerts_on and moves:
+        top = sorted(moves, key=lambda m: -abs(m["change"]))[:3]
+        txt = "Line move: " + "; ".join(f"{m['team']} {m['old']:.2f}→{m['new']:.2f}" for m in top)
+        alerts.insert(0, f"{stamp} 📈 {txt}")
+        st.toast("📈 " + txt)
+    del alerts[30:]
+
+    rem = d.attrs.get("remaining")
+    n_started = int(d.drop_duplicates("game")["started"].sum()) if "started" in d else 0
+    st.caption(
+        f"Odds fetched {stamp} Sydney"
+        + (f" · {rem} Odds API credits left" if rem else "")
+        + (f" · auto-refresh {auto_odds_label.lower()}" if AUTO_SECS else " · auto-refresh off")
+    )
+    if rem and str(rem).isdigit() and int(rem) < 50:
+        st.warning("Odds API credits are running low. Turn auto-refresh off to save them.")
+    if n_started:
+        st.caption(f"{n_started} game(s) already started are hidden from value bets (in-play prices aren't comparable).")
+
+    if alerts:
+        with st.expander(f"🔔 Recent alerts ({len(alerts)})", expanded=bool(alerts_on and (moves or (prev is not None and (now_keys - prev))))):
+            for a_ in alerts[:10]:
+                st.markdown(a_)
+            st.caption("Alerts only appear while this app is open. It can't buzz your phone when closed.")
+    mv = movement.movers(hist, d[~d["started"]]) if "started" in d else movement.movers(hist, d)
+    if not mv.empty and (mv["change"].abs() > 0.005).any():
+        with st.expander("📈 Line movement since first seen"):
+            for r_ in mv.head(8).itertuples():
+                arrow = "▲" if r_.change > 0 else "▼"
+                st.markdown(f"**{r_.team}** · {r_.first:.2f} → {r_.now:.2f} {arrow} {abs(r_.change) * 100:.1f}%  \n<span style='opacity:.6'>{r_.game}</span>", unsafe_allow_html=True)
+
+    st.caption(
+        f"{len(v)} value bet(s): edge {min_edge * 100:.1f}–{max_edge * 100:.0f}%, best price beats "
+        f"market consensus, 3+ bookmakers · quarter Kelly, 2% cap"
+    )
+    if v.empty:
+        st.info("Nothing passes the filters. That's normal: most games have no value.")
+    for _, r in v.iterrows():
+        card(r)
+        cap = move_caption(hist, r)
+        if cap:
+            st.caption("📈 " + cap)
+        key = f"{r['game']}|{r['team']}"
+        if st.button(f"➕ Log bet: {r['team']} @ {r['odds']:.2f}", key=key):
+            st.session_state.setdefault("log", []).append(
+                dict(placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"), game=r["game"],
+                     bet=r["team"], book=r["book"], odds=r["odds"], stake=round(r["stake"], 2),
+                     model_p=round(r["model_p"], 3), result="pending", note="", kind="ml",
+                     spec=settle.dumps(settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"])))
+            )
+            st.session_state["_toast"] = "Logged"
+            st.rerun()  # full rerun so the Log tab shows it
+        if st.button(f"🧩 Add to multi: {r['team']}", key="slip|" + key):
+            add_to_slip(f"{r['team']} to win", r["odds"], r["model_p"], key=r["game"],
+                        spec=settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"]), rerun=True)
+
+
+bets_panel = frag(AUTO_SECS)(bets_panel)
+with tab_bets:
+    bets_panel()
+
+
+# ---------------- Live (auto-refreshing) ----------------
+def live_panel():
+    import live as lv
+
+    try:
+        lf = lv.fetch_live()
+    except Exception as ex:
+        st.warning(f"Couldn't load live scores: {ex}")
+        return
+    if lf.empty:
+        st.info("No NBA games on the scoreboard right now.")
+        return
+    pre = {}
+    if not df.empty and "is_home" in df:  # pre-game model probability of the home team
+        for r in df[df["is_home"]].itertuples():
+            pre[(r.home_n, r.away_n)] = r.model_p
+    lf = lv.attach_probs(lf, pre)
+    n_live = int((lf["state"] == "in").sum())
+    st.caption(
+        f"Updated {syd(pd.Timestamp.now(tz='UTC'))} Sydney · {n_live} live · "
+        + ("refreshing every 30s" if auto_live else "auto-refresh off")
+    )
+    st.caption("In-game chance is a rough score-and-clock estimate for watching, not a betting signal.")
+    for r in lf.itertuples():
+        with st.container(border=True):
+            if r.state == "in":
+                tag = f"🔴 LIVE · {r.detail}"
+            elif r.state == "post":
+                tag = f"Final · {r.detail}" if r.detail and r.detail != "Final" else "Final"
+            else:
+                tag = f"Starts {syd(r.start, '%a %-I:%M%p')} Sydney"
+            lead_h = r.home_pts > r.away_pts
+            st.markdown(
+                f"<div class='card-sub'>{tag}</div>"
+                f"<div class='card-title'>{r.away} <span style='float:right'>{r.away_pts if r.state != 'pre' else ''}</span></div>"
+                f"<div class='card-title'>{r.home} <span style='float:right'>{r.home_pts if r.state != 'pre' else ''}</span></div>",
+                unsafe_allow_html=True,
+            )
+            if pd.notna(r.p_home):
+                st.progress(float(r.p_home))
+                if r.state == "in":
+                    st.caption(f"Rough chance: {r.home} {r.p_home * 100:.0f}% · {r.away} {(1 - r.p_home) * 100:.0f}%")
+                elif r.state == "pre":
+                    st.caption(f"Pre-game model: {r.home} {r.p_home * 100:.0f}%")
+
+
+live_panel = frag(30 if auto_live else None)(live_panel)
+with tab_live:
+    live_panel()
+
 
 # ---------------- Props ----------------
 with tab_props:

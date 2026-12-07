@@ -40,3 +40,9 @@ holds no secrets, because your API key lives in Secrets, not in the files.
 - Results come from ESPN's unofficial public scoreboard, which can change without notice.
 - Beating the backtest baseline does not mean beating the bookmaker. Compare to
   closing odds and paper trade before staking real money.
+
+## Live data
+- **Live tab**: today's NBA scores, clock and a rough in-game win chance, refreshing every 30 seconds.
+- **Bets tab**: odds refresh automatically (Settings > Auto-refresh odds). Each refresh costs 1 Odds API credit.
+- Alerts for new value bets and line moves show while the app is open (phone push alerts are not built).
+- Games that have started are excluded from value bets, because in-play prices can't be compared with the pre-game model.

@@ -104,6 +104,9 @@ def model_p_over(vals, line):
 
 def build_prop_rows(event, logs, bankroll, au_only=True, kelly_fraction=0.25, stake_cap=0.01):
     """One row per player/market/line/side with model vs market numbers."""
+    ct = event.get("commence_time")
+    if ct and pd.Timestamp(ct) <= pd.Timestamp.now(tz="UTC"):
+        return pd.DataFrame()  # game already started: these are in-play prices, so skip
     books = {}  # book key -> (title, is_au)
     groups = {}  # (player, market, line) -> {"Over": {bk: price}, "Under": {bk: price}}
     for bk in event.get("bookmakers", []):

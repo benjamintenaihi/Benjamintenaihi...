@@ -21,7 +21,10 @@ def build_rows(api_key, bankroll, model, state, penalties=None):
     penalties: optional {team: Elo points lost to injuries}."""
     penalties = penalties or {}
     rows = []
-    for ev in fetch_odds(api_key):
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    fetched_at = pd.Timestamp.now(tz="UTC").isoformat()
+    events = fetch_odds(api_key)
+    for ev in events:
         home, away = norm(ev["home_team"]), norm(ev["away_team"])
         if home not in state["elo"] or away not in state["elo"]:
             continue
@@ -76,6 +79,9 @@ def build_rows(api_key, bankroll, model, state, penalties=None):
                 home_n=home,
                 away_n=away,
                 commence=ev["commence_time"],
+                # prices on a game that has started are in-play prices; a pre-game model can't be compared to them
+                started=start <= now_utc,
+                fetched_at=fetched_at,
                 consensus_p=consensus_p,
                 n_books=len(cons),
                 inj_self=penalties.get(norm(team), 0.0),
@@ -83,14 +89,18 @@ def build_rows(api_key, bankroll, model, state, penalties=None):
                 # does the best price beat the market's own fair price?
                 price_edge=(odds * consensus_p - 1) if consensus_p else None,
             ))
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    out.attrs["remaining"] = getattr(fetch_odds, "last_remaining", None)
+    return out
 
 
 def is_value(df, min_edge, max_edge, min_books=3):
     """Model edge in a believable range AND the best price beats the market consensus."""
+    started = df["started"].fillna(False).astype(bool) if "started" in df else False
     return (
         (df["edge"] >= min_edge)
         & (df["edge"] <= max_edge)
         & (df["price_edge"].fillna(-1) > 0)
         & (df["n_books"] >= min_books)
+        & ~started
     )
