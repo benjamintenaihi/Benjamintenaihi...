@@ -1,7 +1,7 @@
 """Bet log helpers: schema, import, profit/ROI."""
 import pandas as pd
 
-COLUMNS = ["placed", "game", "bet", "book", "odds", "stake", "model_p", "result", "note"]
+COLUMNS = ["placed", "game", "bet", "book", "odds", "stake", "model_p", "result", "note", "kind", "spec"]
 RESULTS = ["pending", "won", "lost", "void"]
 
 
@@ -16,7 +16,7 @@ def normalize(df):
     df["stake"] = pd.to_numeric(df["stake"], errors="coerce")
     df["model_p"] = pd.to_numeric(df["model_p"], errors="coerce")
     df["result"] = df["result"].astype(str).str.lower().where(lambda s: s.isin(RESULTS), "pending")
-    for c in ("placed", "game", "bet", "book", "note"):
+    for c in ("placed", "game", "bet", "book", "note", "kind", "spec"):
         df[c] = df[c].fillna("").astype(str).replace("None", "")
     return df.dropna(subset=["odds", "stake"]).reset_index(drop=True)
 

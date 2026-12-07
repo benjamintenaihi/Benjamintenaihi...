@@ -110,8 +110,14 @@ def _recent_ids():
     return tuple(recent["game_id"].astype(str).tolist()[-220:])
 
 
-def add_to_slip(leg, odds, p=None, key=""):
-    st.session_state.setdefault("slip", []).append(dict(leg=leg, odds=float(odds), p=p, key=key))
+@st.cache_data(ttl=600, show_spinner=False)
+def _box(game_id):
+    from playerstats import _fetch_game
+    return _fetch_game(game_id)
+
+
+def add_to_slip(leg, odds, p=None, key="", spec=None):
+    st.session_state.setdefault("slip", []).append(dict(leg=leg, odds=float(odds), p=p, key=key, spec=spec))
     st.toast(f"Added to multi ({len(st.session_state['slip'])} legs)")
 
 
@@ -220,6 +226,7 @@ with tab_bets:
     elif df.empty:
         st.info("No NBA games with odds right now.")
     else:
+        import settle
         from engine import is_value
 
         v = df[is_value(df, min_edge, max_edge)].sort_values("edge", ascending=False)
@@ -236,11 +243,13 @@ with tab_bets:
                 st.session_state.setdefault("log", []).append(
                     dict(placed=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"), game=r["game"],
                          bet=r["team"], book=r["book"], odds=r["odds"], stake=round(r["stake"], 2),
-                         model_p=round(r["model_p"], 3), result="pending", note="")
+                         model_p=round(r["model_p"], 3), result="pending", note="", kind="ml",
+                         spec=settle.dumps(settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"])))
                 )
                 st.toast("Logged")
             if st.button(f"🧩 Add to multi: {r['team']}", key="slip|" + key):
-                add_to_slip(f"{r['team']} to win", r["odds"], r["model_p"], key=r["game"])
+                add_to_slip(f"{r['team']} to win", r["odds"], r["model_p"], key=r["game"],
+                            spec=settle.ml_spec(r["team"], r["home_n"], r["away_n"], r["commence"]))
 
 # ---------------- Props ----------------
 with tab_props:
@@ -249,6 +258,7 @@ with tab_props:
     elif not Path("games.csv").exists():
         st.info("Build the model first so there's player data to compare against.")
     else:
+        import settle
         from props import DEFAULT_MARKETS, MARKETS, build_prop_rows, is_prop_value, prepare_logs
 
         st.caption(
@@ -339,6 +349,8 @@ with tab_props:
                             if r["n_games"]:
                                 st.caption(f"Last {int(r['n_games'])} games avg {r['avg']:.1f} · recent: {r['last5']}")
                             desc = f"{r['player']} {r['side']} {r['line']:g} {r['market']}"
+                            pspec = settle.prop_spec(r["player"], r["market_key"], r["line"], r["side"],
+                                                     r["home_n"], r["away_n"], r["commence"])
                             b1, b2 = st.columns(2)
                             if b1.button("➕ Log bet", key=f"pl{i}"):
                                 st.session_state.setdefault("log", []).append(dict(
@@ -346,11 +358,11 @@ with tab_props:
                                     game=r["game"], bet=desc, book=r["book"], odds=r["odds"],
                                     stake=round(r["stake"], 2),
                                     model_p=None if pd.isna(r["model_p"]) else round(r["model_p"], 3),
-                                    result="pending", note="prop"))
+                                    result="pending", note="prop", kind="prop", spec=settle.dumps(pspec)))
                                 st.toast("Logged")
                             if b2.button("🧩 Add to multi", key=f"ps{i}"):
                                 add_to_slip(desc, r["odds"], None if pd.isna(r["model_p"]) else r["model_p"],
-                                            key=r["player"])
+                                            key=r["player"], spec=pspec)
                     st.warning(
                         "Prop model = recent averages only. It ignores matchup, minutes changes and who else is "
                         "out. Beating the market consensus is the real test, so paper trade first."
@@ -507,11 +519,15 @@ with tab_log:
                                f"Break-even is {pct(1 / m_odds)}. Every extra leg adds more bookmaker margin.")
                 mbook = st.text_input("Bookmaker (optional)", key="multi_book")
                 if st.button("✅ Save multi to log", use_container_width=True):
+                    import settle
+
+                    mspec = dict(type="multi", legs=[dict(leg=l["leg"], odds=l["odds"], spec=l.get("spec")) for l in slip])
                     log.append(dict(
                         placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"),
                         game=f"{len(slip)}-leg multi", bet=m_desc, book=mbook.strip(),
                         odds=round(m_odds, 2), stake=m_stake,
                         model_p=None if m_p is None else round(m_p, 3), result="pending", note="multi",
+                        kind="multi", spec=settle.dumps(mspec),
                     ))
                     st.session_state["slip"] = []
                     st.toast("Multi saved to Log")
@@ -540,6 +556,7 @@ with tab_log:
                         placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"),
                         game=game.strip(), bet=sel.strip(), book=book_in.strip(),
                         odds=odds_in, stake=stake_in, model_p=None, result=result_in, note=note_in.strip(),
+                        kind="manual", spec="",
                     ))
                     st.rerun()
 
@@ -564,6 +581,51 @@ with tab_log:
         m3.metric("Record", f"{s['wins']}-{s['settled'] - s['wins']}")
         st.caption(f"{s['bets']} bets · {s['pending']} pending · ${s['staked']:.0f} staked on settled bets")
 
+        # --- auto-settle bets that came from cards ---
+        import settle
+
+        n_auto = int(((ldf["result"] == "pending") & (ldf["spec"] != "")).sum())
+        if n_auto:
+            if st.button(f"🔄 Settle finished bets ({n_auto} eligible)", use_container_width=True):
+                try:
+                    from data import fetch_range
+
+                    rng = settle.pending_range(ldf)
+                    with st.spinner("Checking final scores and box scores…"):
+                        games, failed = fetch_range(*rng) if rng else (pd.DataFrame(), 0)
+                        props_ = settle.settle_pending(ldf, games, _box) if not games.empty else []
+                    st.session_state["settle"] = props_
+                    st.session_state["settle_msg"] = (
+                        "" if props_ else "Nothing to settle yet. Games may still be in progress, or ESPN hasn't "
+                        "posted the results."
+                    ) + (f" ({failed} day(s) failed to download.)" if failed else "")
+                except Exception as ex:
+                    st.session_state["settle"] = []
+                    st.session_state["settle_msg"] = f"Couldn't check results: {ex}"
+            if st.session_state.get("settle_msg"):
+                st.info(st.session_state["settle_msg"])
+            props_ = st.session_state.get("settle") or []
+            if props_:
+                st.markdown("**Proposed results. Check them, then apply.**")
+                for p in props_:
+                    icon = {"won": "✅", "lost": "❌", "void": "➖"}[p["result"]]
+                    extra = f" · new odds {p['odds']:.2f}" if p["odds"] else ""
+                    st.markdown(f"{icon} **{p['result'].upper()}** · {p['bet']}{extra}")
+                    st.caption(p["why"])
+                if st.button("Apply these results", type="primary", use_container_width=True):
+                    for p in props_:
+                        i = p["idx"]
+                        if i in ldf.index and ldf.loc[i, "bet"] == p["bet"] and ldf.loc[i, "result"] == "pending":
+                            ldf.loc[i, "result"] = p["result"]
+                            if p["odds"]:
+                                ldf.loc[i, "odds"] = p["odds"]
+                    st.session_state["log"] = ldf.to_dict("records")
+                    st.session_state["settle"], st.session_state["settle_msg"] = [], ""
+                    st.rerun()
+        else:
+            st.caption("Auto-settle works for bets logged from the Bets and Props cards. "
+                       "Hand-typed bets are settled with the Result cell below.")
+
         st.caption("Tap a Result cell to settle a bet. Select a row and press the bin icon to delete it.")
         edited = st.data_editor(
             ldf,
@@ -571,6 +633,8 @@ with tab_log:
             num_rows="dynamic",
             use_container_width=True,
             column_config={
+                "kind": None,
+                "spec": None,
                 "result": st.column_config.SelectboxColumn("result", options=RESULTS, required=True),
                 "odds": st.column_config.NumberColumn("odds", format="%.2f", min_value=1.01),
                 "stake": st.column_config.NumberColumn("stake", format="%.2f", min_value=0.0),

@@ -15,6 +15,7 @@ import unicodedata
 import pandas as pd
 import requests
 
+from data import norm
 from value import kelly
 
 BASE = "https://api.the-odds-api.com/v4/sports/basketball_nba"
@@ -145,7 +146,9 @@ def build_prop_rows(event, logs, bankroll, au_only=True, kelly_fraction=0.25, st
             edge = None if model_p is None else model_p * odds - 1
             stake = 0.0 if model_p is None else min(kelly_fraction * kelly(model_p, odds), stake_cap) * bankroll
             rows.append(dict(
-                game=game, player=player, market=label, line=line, side=side,
+                game=game, player=player, market=label, market_key=mkey, line=line, side=side,
+                home_n=norm(event.get("home_team", "")), away_n=norm(event.get("away_team", "")),
+                commence=event.get("commence_time"),
                 odds=odds, book=books[b][0], au=books[b][1],
                 model_p=model_p, consensus_p=cons, n_books=len(both),
                 edge=edge, price_edge=None if cons is None else odds * cons - 1,
