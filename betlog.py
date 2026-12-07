@@ -30,6 +30,24 @@ def profit(df):
     return p
 
 
+def combine(legs):
+    """Multi slip -> (combined decimal odds, model probability or None, description).
+    legs: list of dicts with leg, odds and optional p (model probability).
+    The model probability assumes the legs are independent."""
+    odds = 1.0
+    ps = []
+    for leg in legs:
+        odds *= float(leg["odds"])
+        ps.append(leg.get("p"))
+    p = None
+    if ps and all(x is not None and x == x for x in ps):
+        p = 1.0
+        for x in ps:
+            p *= float(x)
+    desc = " + ".join(f"{leg['leg']} @{float(leg['odds']):.2f}" for leg in legs)
+    return odds, p, desc
+
+
 def summary(df):
     settled = df[df["result"].isin(["won", "lost"])]
     staked = settled["stake"].sum()

@@ -10,7 +10,7 @@ so no computer or terminal is needed.
    missing, switch the browser to "Desktop site".
 3. Create a new repository, set it to Private.
 4. Add file -> Upload files. Select all the unzipped files (app.py, engine.py,
-   value.py, model.py, data.py, pipeline.py, playerstats.py, injuries.py, fetch_games.py, requirements.txt,
+   value.py, model.py, data.py, pipeline.py, playerstats.py, injuries.py, betlog.py, props.py, fetch_games.py, requirements.txt,
    README.md) and commit. The .streamlit folder is optional (dark theme only).
 5. Go to share.streamlit.io, sign in with GitHub, tap Create app, pick your
    repo, branch main, main file app.py.
@@ -32,6 +32,8 @@ holds no secrets, because your API key lives in Secrets, not in the files.
 
 ## Notes
 - Injuries: ESPN's injury feed is weighted by each player's recent box-score production and converted to an Elo penalty per team. Only players seen in the last 21 days count. It is a heuristic and is NOT backtested; the toggle is in Settings.
+- Props tab: per-event player-prop odds from The Odds API (costs markets x regions credits per game; pick games first). Model = recent form vs line; flagged only when the best price beats the market consensus. Props are mostly US-bookmaker; Australian books may have none.
+- Multi slip (Log tab): add legs from cards or by hand, combined odds are multiplied, saved as one bet.
 - Players tab and injuries both download box scores (cached 6 hours).
 - Odds are cached 10 minutes; each refresh costs 1 Odds API request (~500/month free).
 - Results come from ESPN's unofficial public scoreboard, which can change without notice.

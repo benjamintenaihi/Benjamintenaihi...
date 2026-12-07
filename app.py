@@ -88,6 +88,33 @@ def injury_adjustments():
         return {}, pd.DataFrame(), f"Injury data unavailable ({ex}). Predictions ignore injuries."
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _events(api_key):
+    from props import fetch_events
+    return fetch_events(api_key)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _event_props(api_key, event_id, markets, regions):
+    from props import fetch_event_props
+    return fetch_event_props(api_key, event_id, list(markets), list(regions))
+
+
+def _recent_ids():
+    """Same 21-day game window as the injury check, so box scores are shared via the cache."""
+    gpath = Path("games.csv")
+    if not gpath.exists():
+        return ()
+    gm = pd.read_csv(gpath, parse_dates=["date"])
+    recent = gm[gm["date"] >= gm["date"].max() - pd.Timedelta(days=21)]
+    return tuple(recent["game_id"].astype(str).tolist()[-220:])
+
+
+def add_to_slip(leg, odds, p=None, key=""):
+    st.session_state.setdefault("slip", []).append(dict(leg=leg, odds=float(odds), p=p, key=key))
+    st.toast(f"Added to multi ({len(st.session_state['slip'])} legs)")
+
+
 def pct(x):
     return f"{x * 100:.1f}%"
 
@@ -147,8 +174,8 @@ if "built" in st.session_state:
     b = st.session_state.pop("built")
     st.success(f"Model built from {b['games']:,} games through {b['through']}.")
 
-tab_bets, tab_games, tab_inj, tab_players, tab_log, tab_model = st.tabs(
-    ["Bets", "Games", "Injuries", "Players", "Log", "Model"]
+tab_bets, tab_props, tab_games, tab_inj, tab_players, tab_log, tab_model = st.tabs(
+    ["Bets", "Props", "Games", "Injuries", "Players", "Log", "Model"]
 )
 
 api_key = get_secret("ODDS_API_KEY")
@@ -212,6 +239,122 @@ with tab_bets:
                          model_p=round(r["model_p"], 3), result="pending", note="")
                 )
                 st.toast("Logged")
+            if st.button(f"🧩 Add to multi: {r['team']}", key="slip|" + key):
+                add_to_slip(f"{r['team']} to win", r["odds"], r["model_p"], key=r["game"])
+
+# ---------------- Props ----------------
+with tab_props:
+    if not api_key:
+        st.info("Add your Odds API key in Settings.")
+    elif not Path("games.csv").exists():
+        st.info("Build the model first so there's player data to compare against.")
+    else:
+        from props import DEFAULT_MARKETS, MARKETS, build_prop_rows, is_prop_value, prepare_logs
+
+        st.caption(
+            "Compares each player line with his recent box scores and the market consensus. "
+            "Props are mostly priced by US bookmakers, so Australian books may carry few or none."
+        )
+        try:
+            events = _events(api_key)
+        except Exception as ex:
+            events = []
+            st.warning(f"Couldn't load games: {ex}")
+
+        if events:
+            def ev_label(e):
+                t = pd.Timestamp(e["commence_time"]).tz_convert("Australia/Sydney")
+                return f"{e['away_team']} @ {e['home_team']} · {t:%a %-I:%M%p}"
+
+            by_label = {ev_label(e): e["id"] for e in events}
+            picked = st.multiselect("Games", list(by_label), max_selections=6)
+            mk_pick = st.multiselect(
+                "Markets", list(MARKETS), default=DEFAULT_MARKETS, format_func=lambda k: MARKETS[k][0]
+            )
+            regions = st.multiselect(
+                "Bookmaker regions", ["au", "us"], default=["au", "us"],
+                help="US prices give the market consensus. 'au' are the books you can bet with.",
+            )
+            au_only = st.toggle("Only prices at Australian books", value=True)
+            cost = len(picked) * len(mk_pick) * max(len(regions), 1)
+            st.caption(f"Loading costs about {cost} Odds API credits (free plan is ~500/month).")
+
+            if st.button("🔎 Load props", disabled=not (picked and mk_pick and regions)):
+                with st.spinner("Loading player box scores and prop odds…"):
+                    logs_raw, _ = _recent_logs(_recent_ids())
+                    gm = pd.read_csv("games.csv", parse_dates=["date"])
+                    plogs = prepare_logs(logs_raw, gm)
+                    frames, remaining, errs = [], None, []
+                    for lab in picked:
+                        try:
+                            ev, remaining = _event_props(api_key, by_label[lab], tuple(mk_pick), tuple(regions))
+                            frames.append(build_prop_rows(ev, plogs, bankroll, au_only=au_only))
+                        except Exception as ex:
+                            errs.append(f"{lab}: {ex}")
+                    st.session_state["props"] = dict(
+                        df=pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(),
+                        remaining=remaining, errs=errs,
+                    )
+
+            pr = st.session_state.get("props")
+            if pr:
+                for e in pr["errs"]:
+                    st.warning(e)
+                if pr["remaining"] is not None:
+                    st.caption(f"Odds API credits remaining: {pr['remaining']}")
+                pdf = pr["df"]
+                if pdf.empty:
+                    st.info(
+                        "No prop prices came back for those games. If you're using Australian books only, "
+                        "they may not offer props. Try turning off 'Only prices at Australian books'."
+                    )
+                else:
+                    show_all = st.toggle("Show every line, not just value", value=False)
+                    view = pdf if show_all else pdf[is_prop_value(pdf, min_edge, max_edge)]
+                    view = view.sort_values("edge", ascending=False)
+                    st.caption(
+                        f"{len(view)} of {len(pdf)} lines shown · edge {min_edge * 100:.1f}–{max_edge * 100:.0f}%, "
+                        f"best price beats consensus, model agrees, 6+ recent games"
+                    )
+                    if view.empty:
+                        st.info("Nothing passes the filters. That's normal for props.")
+                    for i, r in view.head(25).iterrows():
+                        with st.container(border=True):
+                            st.markdown(
+                                f"<div class='card-title'>{r['player']} · {r['side']} {r['line']:g} {r['market']}</div>"
+                                f"<div class='card-sub'>{r['game']} · {r['book']}{' 🇦🇺' if r['au'] else ''}</div>",
+                                unsafe_allow_html=True,
+                            )
+                            c1, c2, c3 = st.columns(3)
+                            e = r["edge"]
+                            c1.markdown(f"<div class='lbl'>Odds</div><div class='big'>{r['odds']:.2f}</div>", unsafe_allow_html=True)
+                            if pd.notna(e):
+                                c2.markdown(f"<div class='lbl'>Edge</div><div class='big {'pos' if e > 0 else 'neg'}'>{e * 100:+.1f}%</div>", unsafe_allow_html=True)
+                            else:
+                                c2.markdown("<div class='lbl'>Edge</div><div class='big'>n/a</div>", unsafe_allow_html=True)
+                            c3.markdown(f"<div class='lbl'>Stake</div><div class='big'>${r['stake']:.0f}</div>", unsafe_allow_html=True)
+                            mp = f"model {pct(r['model_p'])}" if pd.notna(r["model_p"]) else "model n/a (too few games)"
+                            cp = f" · consensus {pct(r['consensus_p'])} ({int(r['n_books'])} books)" if pd.notna(r["consensus_p"]) else ""
+                            st.caption(f"{mp}{cp}")
+                            if r["n_games"]:
+                                st.caption(f"Last {int(r['n_games'])} games avg {r['avg']:.1f} · recent: {r['last5']}")
+                            desc = f"{r['player']} {r['side']} {r['line']:g} {r['market']}"
+                            b1, b2 = st.columns(2)
+                            if b1.button("➕ Log bet", key=f"pl{i}"):
+                                st.session_state.setdefault("log", []).append(dict(
+                                    placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"),
+                                    game=r["game"], bet=desc, book=r["book"], odds=r["odds"],
+                                    stake=round(r["stake"], 2),
+                                    model_p=None if pd.isna(r["model_p"]) else round(r["model_p"], 3),
+                                    result="pending", note="prop"))
+                                st.toast("Logged")
+                            if b2.button("🧩 Add to multi", key=f"ps{i}"):
+                                add_to_slip(desc, r["odds"], None if pd.isna(r["model_p"]) else r["model_p"],
+                                            key=r["player"])
+                    st.warning(
+                        "Prop model = recent averages only. It ignores matchup, minutes changes and who else is "
+                        "out. Beating the market consensus is the real test, so paper trade first."
+                    )
 
 # ---------------- Games ----------------
 with tab_games:
@@ -324,6 +467,58 @@ with tab_log:
     from betlog import COLUMNS, RESULTS, normalize, summary, profit
 
     log = st.session_state.setdefault("log", [])
+    slip = st.session_state.setdefault("slip", [])
+
+    # --- multi (parlay) slip ---
+    with st.expander(f"🧩 Multi slip ({len(slip)} leg{'s' if len(slip) != 1 else ''})", expanded=bool(slip)):
+        from betlog import combine
+
+        with st.form("add_leg", clear_on_submit=True):
+            lc1, lc2 = st.columns([3, 1])
+            leg_txt = lc1.text_input("Add a leg (e.g. Booker over 25.5 points)")
+            leg_odds = lc2.number_input("Odds", min_value=1.01, value=1.90, step=0.05, format="%.2f")
+            if st.form_submit_button("Add leg", use_container_width=True) and leg_txt.strip():
+                slip.append(dict(leg=leg_txt.strip(), odds=float(leg_odds), p=None, key=""))
+                st.rerun()
+
+        if not slip:
+            st.caption("Add legs here, or tap 🧩 Add to multi on a bet or prop card.")
+        else:
+            for n, leg in enumerate(slip):
+                lc1, lc2 = st.columns([5, 1])
+                lc1.markdown(f"**{leg['leg']}** · {leg['odds']:.2f}")
+                if lc2.button("✕", key=f"rm{n}"):
+                    slip.pop(n)
+                    st.rerun()
+            keys = [l["key"] for l in slip if l["key"]]
+            if len(keys) != len(set(keys)):
+                st.warning("Two legs share a player or game. They're linked, so the real chance isn't the "
+                           "product of each leg, and bookmakers may price or reject these.")
+            if len(slip) < 2:
+                st.caption("A multi needs at least 2 legs.")
+            else:
+                m_odds, m_p, m_desc = combine(slip)
+                mc1, mc2 = st.columns(2)
+                mc1.metric("Combined odds", f"{m_odds:.2f}")
+                m_stake = mc2.number_input("Stake ($)", min_value=0.0, value=10.0, step=5.0, key="multi_stake")
+                st.caption(f"Pays ${m_stake * m_odds:.2f} if every leg wins (profit ${m_stake * (m_odds - 1):.2f}).")
+                if m_p is not None:
+                    st.caption(f"Model chance all legs win: {pct(m_p)} (assumes legs are independent). "
+                               f"Break-even is {pct(1 / m_odds)}. Every extra leg adds more bookmaker margin.")
+                mbook = st.text_input("Bookmaker (optional)", key="multi_book")
+                if st.button("✅ Save multi to log", use_container_width=True):
+                    log.append(dict(
+                        placed=pd.Timestamp.now(tz="Australia/Sydney").strftime("%Y-%m-%d %H:%M"),
+                        game=f"{len(slip)}-leg multi", bet=m_desc, book=mbook.strip(),
+                        odds=round(m_odds, 2), stake=m_stake,
+                        model_p=None if m_p is None else round(m_p, 3), result="pending", note="multi",
+                    ))
+                    st.session_state["slip"] = []
+                    st.toast("Multi saved to Log")
+                    st.rerun()
+            if st.button("Clear slip", key="clear_slip"):
+                st.session_state["slip"] = []
+                st.rerun()
 
     # --- add your own bet ---
     with st.expander("➕ Add a bet", expanded=not log):
