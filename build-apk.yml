@@ -1,4 +1,4 @@
-name: Build Android APK.github/workflows/build-apk.yml
+name: Build Android APK
 
 # Builds a small Android app that opens your Streamlit app full screen.
 # Run it from the Actions tab: choose "Build Android APK" -> Run workflow -> paste your app URL.
