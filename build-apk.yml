@@ -1,0 +1,294 @@
+name: Build Android APK
+
+# Builds a small Android app that opens your Streamlit app full screen.
+# Run it from the Actions tab: choose "Build Android APK" -> Run workflow -> paste your app URL.
+# The finished APK appears under Releases (right side of your repo's main page).
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Your Streamlit app URL, e.g. https://yourapp.streamlit.app"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the URL
+        env:
+          APP_URL: ${{ inputs.app_url }}
+        run: |
+          case "$APP_URL" in
+            https://*) echo "Using $APP_URL" ;;
+            *) echo "The URL must start with https://"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Write the Android project
+        run: |
+          mkdir -p wrapper/app/src/main/java/com/nbavalue/app wrapper/app/src/main/res/drawable
+
+          cat > wrapper/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "NBAValue"
+          include ':app'
+          EOF
+
+          cat > wrapper/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > wrapper/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          def appUrl = System.getenv("APP_URL") ?: "https://example.com"
+
+          android {
+              namespace 'com.nbavalue.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.nbavalue.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  buildConfigField "String", "APP_URL", "\"${appUrl}\""
+              }
+
+              buildFeatures {
+                  buildConfig true
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF
+
+          cat > wrapper/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="NBA Value"
+                  android:icon="@drawable/ic_launcher"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > wrapper/app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#E8590C"
+                  android:pathData="M54,54m-44,0a44,44 0 1,1 88,0a44,44 0 1,1 -88,0" />
+              <path
+                  android:strokeColor="#2B1B0E"
+                  android:strokeWidth="3"
+                  android:pathData="M10,54 L98,54 M54,10 L54,98" />
+              <path
+                  android:strokeColor="#2B1B0E"
+                  android:strokeWidth="3"
+                  android:pathData="M24,24 Q54,54 24,84 M84,24 Q54,54 84,84" />
+          </vector>
+          EOF
+
+          cat > wrapper/app/src/main/java/com/nbavalue/app/MainActivity.java <<'EOF'
+          package com.nbavalue.app;
+
+          import android.app.Activity;
+          import android.app.DownloadManager;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.webkit.CookieManager;
+          import android.webkit.DownloadListener;
+          import android.webkit.URLUtil;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private static final int FILE_REQ = 1;
+              private WebView web;
+              private ValueCallback<Uri[]> filePathCallback;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.parseColor("#0E1117"));
+                  getWindow().setNavigationBarColor(Color.parseColor("#0E1117"));
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.parseColor("#0E1117"));
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri u = request.getUrl();
+                          String scheme = u.getScheme();
+                          String host = u.getHost() == null ? "" : u.getHost();
+                          boolean isWeb = "http".equals(scheme) || "https".equals(scheme);
+                          boolean mine = host.endsWith("streamlit.app") || host.endsWith("streamlit.io")
+                                  || host.endsWith("github.com");
+                          if (isWeb && mine) {
+                              return false;
+                          }
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, u));
+                          } catch (ActivityNotFoundException e) {
+                              // nothing can open it; ignore
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                                       FileChooserParams params) {
+                          if (filePathCallback != null) {
+                              filePathCallback.onReceiveValue(null);
+                          }
+                          filePathCallback = callback;
+                          try {
+                              startActivityForResult(params.createIntent(), FILE_REQ);
+                          } catch (ActivityNotFoundException e) {
+                              filePathCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.setDownloadListener(new DownloadListener() {
+                      @Override
+                      public void onDownloadStart(String url, String userAgent, String contentDisposition,
+                                                  String mimeType, long contentLength) {
+                          try {
+                              String name = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                              DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                              req.setMimeType(mimeType);
+                              String cookies = CookieManager.getInstance().getCookie(url);
+                              if (cookies != null) {
+                                  req.addRequestHeader("cookie", cookies);
+                              }
+                              req.addRequestHeader("User-Agent", userAgent);
+                              req.setNotificationVisibility(
+                                      DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                              req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+                              ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
+                              Toast.makeText(MainActivity.this, "Downloading " + name, Toast.LENGTH_SHORT).show();
+                          } catch (Exception e) {
+                              Toast.makeText(MainActivity.this, "Download failed", Toast.LENGTH_SHORT).show();
+                          }
+                      }
+                  });
+
+                  web.loadUrl(BuildConfig.APP_URL);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  if (requestCode == FILE_REQ && filePathCallback != null) {
+                      filePathCallback.onReceiveValue(
+                              WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+                      filePathCallback = null;
+                  } else {
+                      super.onActivityResult(requestCode, resultCode, data);
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) {
+                      web.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
+          EOF
+
+      - name: Build the APK
+        env:
+          APP_URL: ${{ inputs.app_url }}
+        run: gradle -p wrapper assembleDebug --no-daemon --stacktrace
+
+      - name: Name the file
+        run: cp wrapper/app/build/outputs/apk/debug/app-debug.apk NBA-Value.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NBA-Value-apk
+          path: NBA-Value.apk
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: NBA Value APK ${{ github.run_number }}
+          files: NBA-Value.apk
